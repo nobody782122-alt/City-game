@@ -1,0 +1,183 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, user-scalable=no, viewport-fit=cover">
+<title>City Game</title>
+<style>
+html,body{margin:0;height:100%;overflow:hidden;background:#9ebdd9}
+canvas{width:100%;height:100%;display:block;touch-action:none}
+#hud{position:fixed;top:12px;left:max(16px,env(safe-area-inset-left));color:#fff;font:600 15px system-ui,sans-serif;text-shadow:0 1px 3px #000;pointer-events:none;white-space:pre-line}
+#stick,#knob{position:fixed;display:none;border-radius:50%;pointer-events:none;transform:translate(-50%,-50%)}
+#stick{width:120px;height:120px;border:2px solid #fff8}
+#knob{width:52px;height:52px;background:#fffa}
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<div id="hud">Loading…</div>
+<div id="stick"></div><div id="knob"></div>
+<script>
+const hud = document.getElementById('hud');
+let failed = false;
+window.onerror = (msg, src, line) => { failed = true; hud.textContent = 'Error: ' + msg + ' (line ' + line + ')'; };
+</script>
+<script src="https://cdn.jsdelivr.net/npm/babylonjs@8.56.0/babylon.js"></script>
+<script>
+const canvas = document.getElementById('c');
+const engine = new BABYLON.Engine(canvas, true);
+// Cap the render resolution so mid-range phones stay smooth
+engine.setHardwareScalingLevel(1 / Math.min(devicePixelRatio || 1, 1.5));
+const scene = new BABYLON.Scene(engine);
+const C = (r, g, b) => new BABYLON.Color3(r, g, b);
+const V = (x, y, z) => new BABYLON.Vector3(x, y, z);
+
+scene.clearColor = new BABYLON.Color4(.62, .74, .85, 1);
+scene.fogMode = BABYLON.Scene.FOGMODE_LINEAR;
+scene.fogColor = C(.62, .74, .85);
+scene.fogStart = 60;
+scene.fogEnd = 260;
+new BABYLON.HemisphericLight('sky', V(0, 1, 0), scene).intensity = .7;
+new BABYLON.DirectionalLight('sun', V(-.5, -1, .3), scene).intensity = .8;
+
+function material(color, texture) {
+  const m = new BABYLON.StandardMaterial('m', scene);
+  m.diffuseColor = color;
+  m.specularColor = C(0, 0, 0);
+  if (texture) m.diffuseTexture = texture;
+  return m;
+}
+
+function windowTexture(wall) {
+  const t = new BABYLON.DynamicTexture('w', 128, scene, true);
+  const g = t.getContext();
+  g.fillStyle = wall;
+  g.fillRect(0, 0, 128, 128);
+  for (const x of [0, 64]) for (const y of [0, 64]) {
+    g.fillStyle = '#26384a';
+    g.fillRect(x + 12, y + 12, 40, 40);
+    g.fillStyle = '#6f93ad';
+    g.fillRect(x + 14, y + 14, 36, 14);
+  }
+  t.update();
+  t.wrapU = t.wrapV = BABYLON.Texture.WRAP_ADDRESSMODE;
+  return t;
+}
+
+// ---- City: 6 x 6 blocks (300 m x 300 m) ----
+const wallMats = ['#b9a58c', '#8d97a3', '#a86f5c', '#d8d3c6'].map(c => material(C(1, 1, 1), windowTexture(c)));
+const groups = wallMats.map(() => []);
+const pavements = [];
+const solids = [];
+let seed = 7;
+const rand = () => (seed = (seed * 16807) % 2147483647) / 2147483647;
+
+BABYLON.MeshBuilder.CreateGround('road', { width: 300, height: 300 }, scene).material = material(C(.16, .17, .19));
+
+for (let i = 0; i < 6; i++) for (let j = 0; j < 6; j++) {
+  const cx = -125 + i * 50, cz = -125 + j * 50;
+  const pave = BABYLON.MeshBuilder.CreateBox('pave', { width: 36, depth: 36, height: .15 }, scene);
+  pave.position.set(cx, .075, cz);
+  pavements.push(pave);
+  for (const dx of [-8.5, 8.5]) for (const dz of [-8.5, 8.5]) {
+    const w = 11 + rand() * 3, d = 11 + rand() * 3, h = 7 + rand() * rand() * 38;
+    const side = new BABYLON.Vector4(0, 0, 2, Math.round(h / 7));
+    const roof = new BABYLON.Vector4(0, 0, 0, 0);
+    const b = BABYLON.MeshBuilder.CreateBox('b', { width: w, depth: d, height: h, wrap: true, faceUV: [side, side, side, side, roof, roof] }, scene);
+    b.position.set(cx + dx, h / 2, cz + dz);
+    groups[Math.floor(rand() * 4)].push(b);
+    solids.push({ x: cx + dx, z: cz + dz, hw: w / 2, hd: d / 2, h });
+  }
+}
+
+// Merge meshes so the phone has far fewer things to draw
+function merge(list, mat) {
+  if (!list.length) return;
+  const m = BABYLON.Mesh.MergeMeshes(list, true, true);
+  m.material = mat;
+  m.freezeWorldMatrix();
+}
+groups.forEach((list, k) => merge(list, wallMats[k]));
+merge(pavements, material(C(.55, .55, .53)));
+
+// ---- Player and camera ----
+const player = BABYLON.MeshBuilder.CreateCapsule('player', { height: 1.8, radius: .4 }, scene);
+player.material = material(C(.9, .35, .15));
+player.position.set(0, .9, 0);
+const visor = BABYLON.MeshBuilder.CreateBox('visor', { width: .45, height: .18, depth: .2 }, scene);
+visor.parent = player;
+visor.position.set(0, .5, .35);
+visor.material = material(C(.05, .05, .08));
+
+const camera = new BABYLON.FreeCamera('cam', V(0, 4, -7), scene);
+camera.fov = 1;
+camera.minZ = .2;
+camera.maxZ = 270;
+
+// ---- Touch controls ----
+const stick = document.getElementById('stick'), knob = document.getElementById('knob');
+let yaw = 0, pitch = .3, jx = 0, jy = 0, move = null, look = null;
+const place = (el, x, y) => { el.style.display = 'block'; el.style.left = x + 'px'; el.style.top = y + 'px'; };
+
+canvas.addEventListener('pointerdown', e => {
+  canvas.setPointerCapture(e.pointerId);
+  const touch = { id: e.pointerId, x: e.clientX, y: e.clientY };
+  if (e.clientX < innerWidth / 2 && !move) {
+    move = touch;
+    place(stick, touch.x, touch.y);
+    place(knob, touch.x, touch.y);
+  } else if (!look) look = touch;
+});
+canvas.addEventListener('pointermove', e => {
+  if (move && e.pointerId === move.id) {
+    let dx = e.clientX - move.x, dy = e.clientY - move.y;
+    const k = Math.min(1, 60 / (Math.hypot(dx, dy) || 1));
+    dx *= k; dy *= k;
+    jx = dx / 60; jy = dy / 60;
+    place(knob, move.x + dx, move.y + dy);
+  } else if (look && e.pointerId === look.id) {
+    yaw += (e.clientX - look.x) * .006;
+    pitch = Math.max(.08, Math.min(1.2, pitch + (e.clientY - look.y) * .004));
+    look.x = e.clientX; look.y = e.clientY;
+  }
+});
+function release(e) {
+  if (move && e.pointerId === move.id) { move = null; jx = jy = 0; stick.style.display = knob.style.display = 'none'; }
+  if (look && e.pointerId === look.id) look = null;
+}
+canvas.addEventListener('pointerup', release);
+canvas.addEventListener('pointercancel', release);
+
+// ---- Movement and collision ----
+const blocked = (x, z, r, y = 0) => solids.some(s => y < s.h && Math.abs(x - s.x) < s.hw + r && Math.abs(z - s.z) < s.hd + r);
+const clamp = v => Math.max(-149, Math.min(149, v));
+
+scene.onBeforeRenderObservable.add(() => {
+  const dt = Math.min(engine.getDeltaTime() / 1000, .05);
+  const sin = Math.sin(yaw), cos = Math.cos(yaw);
+  const vx = -jy * sin + jx * cos, vz = -jy * cos - jx * sin;
+  const p = player.position;
+  const nx = clamp(p.x + vx * 7 * dt), nz = clamp(p.z + vz * 7 * dt);
+  if (!blocked(nx, p.z, .4)) p.x = nx;
+  if (!blocked(p.x, nz, .4)) p.z = nz;
+  if (vx || vz) player.rotation.y = Math.atan2(vx, vz);
+
+  // Pull the camera closer when a building is in the way
+  const flat = Math.cos(pitch), up = Math.sin(pitch);
+  let dist = .5;
+  for (let t = .5; t <= 7; t += .25) {
+    if (blocked(p.x - sin * flat * t, p.z - cos * flat * t, .3, 1.9 + up * t)) break;
+    dist = t;
+  }
+  camera.position.set(p.x - sin * flat * dist, 1.9 + up * dist, p.z - cos * flat * dist);
+  camera.setTarget(V(p.x, 1.9, p.z));
+});
+
+setInterval(() => {
+  if (!failed) hud.textContent = Math.round(engine.getFps()) + ' fps\nLeft thumb moves, right thumb looks';
+}, 500);
+engine.runRenderLoop(() => scene.render());
+addEventListener('resize', () => engine.resize());
+</script>
+</body>
+</html>
